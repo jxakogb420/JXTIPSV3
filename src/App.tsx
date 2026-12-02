@@ -34,7 +34,9 @@ import {
   fetchLiveCompetitions,
   fetchTeamHistoriesForMatches,
   fetchTeamHistory,
+  getServerProvidersStatus,
   loadProviderKeys,
+  probeServerProviders,
   saveProviderKeys
 } from './services/sportsDataService';
 import {
@@ -1318,6 +1320,7 @@ const SettingsAndKeysModal: React.FC<{
   onSaved: () => void;
 }> = ({ pollingSec, onChangePolling, onClose, onSaved }) => {
   const initial = loadProviderKeys();
+  const serverStatus = getServerProvidersStatus();
   const [oddsKey, setOddsKey] = useState(initial.oddsApiKey);
   const [afKey, setAfKey] = useState(initial.apiFootballKey);
 
@@ -1334,6 +1337,56 @@ const SettingsAndKeysModal: React.FC<{
       >
         <div className="display" style={{ fontSize: 17, fontWeight: 700 }}>
           Ajustes y Proveedores API
+        </div>
+
+        <div
+          style={{
+            marginTop: 10,
+            padding: '10px 12px',
+            borderRadius: 10,
+            background: 'var(--pitch)',
+            border: '1px solid var(--border)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6
+          }}
+        >
+          <div className="mono" style={{ fontSize: 11, color: 'var(--cyan)', fontWeight: 600 }}>
+            CONEXIÓN AUTOMÁTICA AL ABRIR LA WEB ({serverStatus.serverProxy ? 'PROXY VERCEL ACTIVO' : 'MODO DIRECTO'})
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            <span className="pill" style={{ background: 'var(--deep-emerald)', color: 'var(--neon-green)' }}>
+              ESPN Live: Activa
+            </span>
+            <span
+              className="pill"
+              style={{
+                background: serverStatus.oddsApi || oddsKey ? 'var(--deep-emerald)' : 'rgba(255,255,255,0.06)',
+                color: serverStatus.oddsApi || oddsKey ? 'var(--neon-green)' : 'var(--slate)'
+              }}
+            >
+              Odds API: {serverStatus.oddsApi ? 'Vercel Env' : oddsKey ? 'Local' : 'Sin clave'}
+            </span>
+            <span
+              className="pill"
+              style={{
+                background: serverStatus.apiFootball || afKey ? 'var(--deep-emerald)' : 'rgba(255,255,255,0.06)',
+                color: serverStatus.apiFootball || afKey ? 'var(--neon-green)' : 'var(--slate)'
+              }}
+            >
+              API-Football: {serverStatus.apiFootball ? 'Vercel Env' : afKey ? 'Local' : 'Sin clave'}
+            </span>
+            {serverStatus.sportmonks && (
+              <span className="pill" style={{ background: 'var(--deep-emerald)', color: 'var(--neon-green)' }}>
+                Sportmonks: Vercel Env
+              </span>
+            )}
+            {serverStatus.sportradar && (
+              <span className="pill" style={{ background: 'var(--deep-emerald)', color: 'var(--neon-green)' }}>
+                Sportradar: Vercel Env
+              </span>
+            )}
+          </div>
         </div>
 
         <div style={{ marginTop: 12, marginBottom: 14 }}>
@@ -1355,26 +1408,34 @@ const SettingsAndKeysModal: React.FC<{
         </div>
 
         <label className="mono" style={{ fontSize: 11, color: 'var(--slate)' }}>
-          THE ODDS API v4 KEY (VITE_ODDS_API_KEY)
+          THE ODDS API v4 KEY (ODDS_API_KEY / VITE_ODDS_API_KEY)
         </label>
         <input
           type="password"
           className="input"
           value={oddsKey}
           onChange={(e) => setOddsKey(e.target.value)}
-          placeholder="Opcional: clave para cuotas reales de casas"
+          placeholder={
+            serverStatus.oddsApi
+              ? 'Conectada automáticamente desde Vercel (opcional sobrescribir)'
+              : 'Opcional: clave para cuotas reales de casas'
+          }
           style={{ width: '100%', marginTop: 4, marginBottom: 12 }}
         />
 
         <label className="mono" style={{ fontSize: 11, color: 'var(--slate)' }}>
-          API-FOOTBALL v3 KEY (VITE_API_FOOTBALL_KEY)
+          API-FOOTBALL v3 KEY (API_FOOTBALL_KEY / VITE_API_FOOTBALL_KEY)
         </label>
         <input
           type="password"
           className="input"
           value={afKey}
           onChange={(e) => setAfKey(e.target.value)}
-          placeholder="Opcional: clave API-Football"
+          placeholder={
+            serverStatus.apiFootball
+              ? 'Conectada automáticamente desde Vercel (opcional sobrescribir)'
+              : 'Opcional: clave API-Football'
+          }
           style={{ width: '100%', marginTop: 4, marginBottom: 16 }}
         />
 
@@ -1385,8 +1446,9 @@ const SettingsAndKeysModal: React.FC<{
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => {
+            onClick={async () => {
               saveProviderKeys({ oddsApiKey: oddsKey.trim(), apiFootballKey: afKey.trim() });
+              await probeServerProviders(true);
               onSaved();
             }}
           >

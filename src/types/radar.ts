@@ -519,7 +519,9 @@ export interface FeedDiagnostics {
   statusDetail: string;
   apiFootballConfigured: boolean;
   sportmonksConfigured: boolean;
+  sportradarConfigured?: boolean;
   oddsApiConfigured: boolean;
+  serverProxyConnected?: boolean;
 }
 
 export interface MatchFilters {
