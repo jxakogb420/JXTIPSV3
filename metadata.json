@@ -1,0 +1,6 @@
+{
+  "name": "Football Radar AI",
+  "description": "Plataforma profesional de análisis predictivo de fútbol en tiempo real, radar de acontecimientos, mercados y detección de value bets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

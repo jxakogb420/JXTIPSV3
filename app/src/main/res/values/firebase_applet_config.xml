@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-football-3f1ef7e9-6fbe-4c12-893b-f8eba40c6df5</string>
+    <string name="recaptcha_site_key" translatable="false">6LcAZTouAAAAAE2NOPPkNOf7OoPsX6Ks46Ic2B8w</string>
+</resources>

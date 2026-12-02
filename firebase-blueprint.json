@@ -1,0 +1,157 @@
+{
+  "entities": {
+    "PredictionLog": {
+      "title": "PredictionLog",
+      "description": "Logged probabilistic prediction with timestamp, market, odds, and settled outcome for Brier Score and Log Loss evaluation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID."
+        },
+        "matchId": {
+          "type": "string",
+          "description": "External fixture identifier."
+        },
+        "matchTitle": {
+          "type": "string",
+          "description": "Home vs Away display title."
+        },
+        "competitionName": {
+          "type": "string",
+          "description": "Competition display name."
+        },
+        "minute": {
+          "type": "integer",
+          "description": "Match minute when the prediction was logged."
+        },
+        "market": {
+          "type": "string",
+          "description": "Target prediction event or betting market."
+        },
+        "selection": {
+          "type": "string",
+          "description": "Predicted side or threshold."
+        },
+        "modelProbability": {
+          "type": "number",
+          "description": "Model estimated probability in [0.0, 1.0]."
+        },
+        "decimalOdds": {
+          "type": "number",
+          "description": "Optional verified decimal odds from provider."
+        },
+        "expectedValue": {
+          "type": "number",
+          "description": "Optional EV = (modelProbability * decimalOdds) - 1."
+        },
+        "methodology": {
+          "type": "string",
+          "description": "Statistical model tag used for this prediction."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "WON", "LOST", "VOID"],
+          "description": "Settlement status of the logged prediction."
+        },
+        "outcome": {
+          "type": "integer",
+          "description": "Settled binary outcome (1 = hit, 0 = miss)."
+        },
+        "brierContribution": {
+          "type": "number",
+          "description": "Squared error (modelProbability - outcome)^2."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when logged (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when last updated (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "matchId",
+        "matchTitle",
+        "competitionName",
+        "minute",
+        "market",
+        "selection",
+        "modelProbability",
+        "methodology",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackedMatch": {
+      "title": "TrackedMatch",
+      "description": "User-pinned match for live radar alerts and tactical tracking.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID."
+        },
+        "matchId": {
+          "type": "string",
+          "description": "External fixture identifier."
+        },
+        "competitionId": {
+          "type": "string",
+          "description": "Competition catalog identifier."
+        },
+        "homeTeam": {
+          "type": "string",
+          "description": "Home team name."
+        },
+        "awayTeam": {
+          "type": "string",
+          "description": "Away team name."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional user tactical notes."
+        },
+        "alertsEnabled": {
+          "type": "boolean",
+          "description": "Whether rhythm-change radar alerts are active."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when pinned."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when updated."
+        }
+      },
+      "required": [
+        "userId",
+        "matchId",
+        "competitionId",
+        "homeTeam",
+        "awayTeam",
+        "alertsEnabled",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/predictionLogs/{logId}": {
+      "schema": { "$ref": "#/entities/PredictionLog" },
+      "description": "Per-user prediction evaluation records for Brier Score and Log Loss tracking."
+    },
+    "/users/{userId}/trackedMatches/{matchId}": {
+      "schema": { "$ref": "#/entities/TrackedMatch" },
+      "description": "Per-user pinned matches for live radar monitoring."
+    }
+  }
+}

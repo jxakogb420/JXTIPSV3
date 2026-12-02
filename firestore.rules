@@ -1,0 +1,131 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidPredictionLog(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.matchId is string && data.matchId.size() >= 1 && data.matchId.size() <= 64 &&
+             data.matchTitle is string && data.matchTitle.size() >= 1 && data.matchTitle.size() <= 120 &&
+             data.competitionName is string && data.competitionName.size() >= 1 && data.competitionName.size() <= 80 &&
+             data.minute is int && data.minute >= 0 && data.minute <= 130 &&
+             data.market is string && data.market.size() >= 1 && data.market.size() <= 64 &&
+             data.selection is string && data.selection.size() >= 1 && data.selection.size() <= 80 &&
+             data.modelProbability is number && data.modelProbability >= 0.0 && data.modelProbability <= 1.0 &&
+             data.methodology is string && data.methodology.size() >= 1 && data.methodology.size() <= 120 &&
+             data.status in ['PENDING', 'WON', 'LOST', 'VOID'] &&
+             (!('decimalOdds' in data) || (data.decimalOdds is number && data.decimalOdds >= 1.01 && data.decimalOdds <= 1000.0)) &&
+             (!('expectedValue' in data) || (data.expectedValue is number && data.expectedValue >= -1.0 && data.expectedValue <= 50.0)) &&
+             (!('outcome' in data) || (data.outcome is int && data.outcome in [0, 1])) &&
+             (!('brierContribution' in data) || (data.brierContribution is number && data.brierContribution >= 0.0 && data.brierContribution <= 1.0)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTrackedMatch(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.matchId is string && data.matchId.size() >= 1 && data.matchId.size() <= 64 &&
+             data.competitionId is string && data.competitionId.size() >= 1 && data.competitionId.size() <= 64 &&
+             data.homeTeam is string && data.homeTeam.size() >= 1 && data.homeTeam.size() <= 80 &&
+             data.awayTeam is string && data.awayTeam.size() >= 1 && data.awayTeam.size() <= 80 &&
+             data.alertsEnabled is bool &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow read, write: if false;
+
+      match /predictionLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(logId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'matchId', 'matchTitle', 'competitionName',
+                           'minute', 'market', 'selection', 'modelProbability',
+                           'methodology', 'status', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'matchId', 'matchTitle', 'competitionName',
+                           'minute', 'market', 'selection', 'modelProbability',
+                           'decimalOdds', 'expectedValue', 'methodology', 'status',
+                           'outcome', 'brierContribution', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().status == 'PENDING' &&
+                         isValidPredictionLog(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(logId) &&
+                         isValidPredictionLog(incoming(), userId) &&
+                         existing().status == 'PENDING' &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().status in ['WON', 'LOST', 'VOID'] &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'status', 'outcome', 'brierContribution', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+
+      match /trackedMatches/{matchId} {
+        allow get: if isOwner(userId) && isValidId(matchId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(matchId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'matchId', 'competitionId',
+                           'homeTeam', 'awayTeam', 'alertsEnabled',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'matchId', 'competitionId',
+                           'homeTeam', 'awayTeam', 'notes', 'alertsEnabled',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTrackedMatch(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(matchId) &&
+                         isValidTrackedMatch(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['alertsEnabled', 'updatedAt']) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt'])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(matchId);
+      }
+    }
+  }
+}
