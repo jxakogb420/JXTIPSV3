@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BarChart3,
   Calendar,
-  KeyRound,
   Radar,
   RefreshCw,
   Search,
@@ -33,11 +32,7 @@ import {
   enrichEspnMatchSummary,
   fetchLiveCompetitions,
   fetchTeamHistoriesForMatches,
-  fetchTeamHistory,
-  getServerProvidersStatus,
-  loadProviderKeys,
-  probeServerProviders,
-  saveProviderKeys
+  fetchTeamHistory
 } from './services/sportsDataService';
 import {
   AppRoute,
@@ -117,14 +112,13 @@ export default function App() {
   const [route, setRoute] = useState<AppRoute>('live');
   const [previousRoute, setPreviousRoute] = useState<Exclude<AppRoute, 'match_detail'>>('live');
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
-  const [showSettingsModal, setShowSettingsModal] = useState(false);
 
   const [matches, setMatches] = useState<MatchSnapshot[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
   const [diagnostics, setDiagnostics] = useState<FeedDiagnostics>({
     connectionStatus: 'ACTUALIZANDO',
     primarySource: 'ESPN Live Feed',
-    oddsSource: 'Comprobando proveedores...',
+    oddsSource: 'Cargando datos en vivo...',
     lastUpdatedMs: 0,
     statusDetail: 'Conectando con competiciones en tiempo real...',
     apiFootballConfigured: false,
@@ -132,7 +126,7 @@ export default function App() {
     oddsApiConfigured: false
   });
 
-  const [pollingSec, setPollingSec] = useState<number>(30);
+  const pollingSec = 45;
   const [liveQuery, setLiveQuery] = useState('');
   const [showLiveSearch, setShowLiveSearch] = useState(false);
   const [dateWindow, setDateWindow] = useState<DateWindowFilter>('TODAY');
@@ -161,17 +155,37 @@ export default function App() {
     }, 6500);
   }, []);
 
-  const refreshFeed = useCallback(async () => {
-    setIsSyncing(true);
-    const result = await fetchLiveCompetitions(ALL_COMPETITIONS, dateWindow);
-    setMatches(result.matches);
-    setDiagnostics(result.diagnostics);
-    setIsSyncing(false);
+  const refreshInFlightRef = useRef(false);
 
-    if (result.matches.length > 0) {
-      fetchTeamHistoriesForMatches(result.matches, 40).then((loaded) => {
-        setHistoriesByMatchId((prev) => ({ ...prev, ...loaded }));
-      });
+  const refreshFeed = useCallback(async () => {
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    setIsSyncing(true);
+    try {
+      const result = await fetchLiveCompetitions(ALL_COMPETITIONS, dateWindow);
+      setMatches(result.matches);
+      setDiagnostics(result.diagnostics);
+
+      if (result.matches.length > 0) {
+        fetchTeamHistoriesForMatches(result.matches, 16)
+          .then((loaded) => {
+            if (Object.keys(loaded).length > 0) {
+              setHistoriesByMatchId((prev) => ({ ...prev, ...loaded }));
+            }
+          })
+          .catch(() => {
+            // ignore background history fetch failures
+          });
+      }
+    } catch {
+      setDiagnostics((prev) => ({
+        ...prev,
+        connectionStatus: 'SIN CONEXIÓN',
+        statusDetail: 'No se pudo completar la sincronización. Pulsa actualizar para reintentar.'
+      }));
+    } finally {
+      setIsSyncing(false);
+      refreshInFlightRef.current = false;
     }
   }, [dateWindow]);
 
@@ -359,16 +373,20 @@ export default function App() {
       setRoute('match_detail');
       const found = matches.find((m) => m.id === matchId);
       if (found) {
-        const [updated, homeH, awayH] = await Promise.all([
-          enrichEspnMatchSummary(found),
-          fetchTeamHistory(found.competition, found.homeTeamId, found.homeTeamName, 10, true),
-          fetchTeamHistory(found.competition, found.awayTeamId, found.awayTeamName, 10, true)
-        ]);
-        setMatches((prev) => prev.map((m) => (m.id === matchId ? updated : m)));
-        setHistoriesByMatchId((prev) => ({
-          ...prev,
-          [matchId]: { home: homeH, away: awayH }
-        }));
+        try {
+          const [updated, homeH, awayH] = await Promise.all([
+            enrichEspnMatchSummary(found),
+            fetchTeamHistory(found.competition, found.homeTeamId, found.homeTeamName, 10, true),
+            fetchTeamHistory(found.competition, found.awayTeamId, found.awayTeamName, 10, true)
+          ]);
+          setMatches((prev) => prev.map((m) => (m.id === matchId ? updated : m)));
+          setHistoriesByMatchId((prev) => ({
+            ...prev,
+            [matchId]: { home: homeH, away: awayH }
+          }));
+        } catch {
+          // keep currently loaded match data if detail enrichment fails
+        }
       }
     },
     [matches, route]
@@ -492,15 +510,6 @@ export default function App() {
               title="Sincronizar ahora"
             >
               <RefreshCw size={16} color="var(--neon-green)" />
-            </button>
-            <button
-              type="button"
-              className="btn-icon"
-              aria-label="Ajustes y claves API"
-              onClick={() => setShowSettingsModal(true)}
-              title="Ajustes"
-            >
-              <KeyRound size={16} color="var(--slate)" />
             </button>
           </div>
         </div>
@@ -920,18 +929,6 @@ export default function App() {
         onOpenMatch={openMatchDetail}
         onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
       />
-
-      {showSettingsModal && (
-        <SettingsAndKeysModal
-          pollingSec={pollingSec}
-          onChangePolling={setPollingSec}
-          onClose={() => setShowSettingsModal(false)}
-          onSaved={() => {
-            setShowSettingsModal(false);
-            refreshFeed();
-          }}
-        />
-      )}
     </div>
   );
 }
@@ -1313,149 +1310,3 @@ const Top10TrendRowCard: React.FC<{
   );
 };
 
-const SettingsAndKeysModal: React.FC<{
-  pollingSec: number;
-  onChangePolling: (sec: number) => void;
-  onClose: () => void;
-  onSaved: () => void;
-}> = ({ pollingSec, onChangePolling, onClose, onSaved }) => {
-  const initial = loadProviderKeys();
-  const serverStatus = getServerProvidersStatus();
-  const [oddsKey, setOddsKey] = useState(initial.oddsApiKey);
-  const [afKey, setAfKey] = useState(initial.apiFootballKey);
-
-  return (
-    <div
-      className="drawer-backdrop"
-      style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}
-      onClick={onClose}
-    >
-      <div
-        className="card"
-        style={{ width: 'min(480px, 100%)', background: 'var(--elevated)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="display" style={{ fontSize: 17, fontWeight: 700 }}>
-          Ajustes y Proveedores API
-        </div>
-
-        <div
-          style={{
-            marginTop: 10,
-            padding: '10px 12px',
-            borderRadius: 10,
-            background: 'var(--pitch)',
-            border: '1px solid var(--border)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 6
-          }}
-        >
-          <div className="mono" style={{ fontSize: 11, color: 'var(--cyan)', fontWeight: 600 }}>
-            CONEXIÓN AUTOMÁTICA AL ABRIR LA WEB ({serverStatus.serverProxy ? 'PROXY VERCEL ACTIVO' : 'MODO DIRECTO'})
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            <span className="pill" style={{ background: 'var(--deep-emerald)', color: 'var(--neon-green)' }}>
-              ESPN Live: Activa
-            </span>
-            <span
-              className="pill"
-              style={{
-                background: serverStatus.oddsApi || oddsKey ? 'var(--deep-emerald)' : 'rgba(255,255,255,0.06)',
-                color: serverStatus.oddsApi || oddsKey ? 'var(--neon-green)' : 'var(--slate)'
-              }}
-            >
-              Odds API: {serverStatus.oddsApi ? 'Vercel Env' : oddsKey ? 'Local' : 'Sin clave'}
-            </span>
-            <span
-              className="pill"
-              style={{
-                background: serverStatus.apiFootball || afKey ? 'var(--deep-emerald)' : 'rgba(255,255,255,0.06)',
-                color: serverStatus.apiFootball || afKey ? 'var(--neon-green)' : 'var(--slate)'
-              }}
-            >
-              API-Football: {serverStatus.apiFootball ? 'Vercel Env' : afKey ? 'Local' : 'Sin clave'}
-            </span>
-            {serverStatus.sportmonks && (
-              <span className="pill" style={{ background: 'var(--deep-emerald)', color: 'var(--neon-green)' }}>
-                Sportmonks: Vercel Env
-              </span>
-            )}
-            {serverStatus.sportradar && (
-              <span className="pill" style={{ background: 'var(--deep-emerald)', color: 'var(--neon-green)' }}>
-                Sportradar: Vercel Env
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div style={{ marginTop: 12, marginBottom: 14 }}>
-          <div className="mono" style={{ fontSize: 11, color: 'var(--slate)', marginBottom: 6 }}>
-            FRECUENCIA DE ACTUALIZACIÓN EN VIVO
-          </div>
-          <div className="chip-row">
-            {[15, 30, 60].map((sec) => (
-              <button
-                key={sec}
-                type="button"
-                className={`chip ${pollingSec === sec ? 'selected' : ''}`}
-                onClick={() => onChangePolling(sec)}
-              >
-                {sec}s
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <label className="mono" style={{ fontSize: 11, color: 'var(--slate)' }}>
-          THE ODDS API v4 KEY (ODDS_API_KEY / VITE_ODDS_API_KEY)
-        </label>
-        <input
-          type="password"
-          className="input"
-          value={oddsKey}
-          onChange={(e) => setOddsKey(e.target.value)}
-          placeholder={
-            serverStatus.oddsApi
-              ? 'Conectada automáticamente desde Vercel (opcional sobrescribir)'
-              : 'Opcional: clave para cuotas reales de casas'
-          }
-          style={{ width: '100%', marginTop: 4, marginBottom: 12 }}
-        />
-
-        <label className="mono" style={{ fontSize: 11, color: 'var(--slate)' }}>
-          API-FOOTBALL v3 KEY (API_FOOTBALL_KEY / VITE_API_FOOTBALL_KEY)
-        </label>
-        <input
-          type="password"
-          className="input"
-          value={afKey}
-          onChange={(e) => setAfKey(e.target.value)}
-          placeholder={
-            serverStatus.apiFootball
-              ? 'Conectada automáticamente desde Vercel (opcional sobrescribir)'
-              : 'Opcional: clave API-Football'
-          }
-          style={{ width: '100%', marginTop: 4, marginBottom: 16 }}
-        />
-
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button type="button" className="btn" onClick={onClose}>
-            Cancelar
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={async () => {
-              saveProviderKeys({ oddsApiKey: oddsKey.trim(), apiFootballKey: afKey.trim() });
-              await probeServerProviders(true);
-              onSaved();
-            }}
-          >
-            Guardar y sincronizar
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-};

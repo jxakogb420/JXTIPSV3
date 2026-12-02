@@ -138,6 +138,56 @@ export function saveProviderKeys(keys: ProviderApiKeys): void {
   }
 }
 
+async function fetchWithTimeout(
+  url: string,
+  options?: RequestInit,
+  timeoutMs: number = 8000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function isValidCachedMatch(raw: unknown): raw is MatchSnapshot {
+  if (!raw || typeof raw !== 'object') return false;
+  const m = raw as Partial<MatchSnapshot>;
+  return Boolean(
+    typeof m.id === 'string' &&
+      m.competition &&
+      typeof m.competition.country === 'string' &&
+      typeof m.competition.name === 'string' &&
+      typeof m.homeTeamName === 'string' &&
+      typeof m.awayTeamName === 'string' &&
+      m.statsHome &&
+      m.statsAway &&
+      Array.isArray(m.events) &&
+      Array.isArray(m.timeline) &&
+      Array.isArray(m.missingMetrics)
+  );
+}
+
 async function fetchEspnJson(
   espnPath: string,
   params?: Record<string, string>
@@ -147,27 +197,29 @@ async function fetchEspnJson(
   const qs = query.toString();
   const directUrl = `https://site.api.espn.com/apis/site/v2/sports/soccer/${cleanPath}${qs ? `?${qs}` : ''}`;
 
+  try {
+    const resp = await fetchWithTimeout(directUrl, undefined, 7500);
+    if (resp.ok) {
+      return await resp.json();
+    }
+  } catch {
+    // fallback to Vercel proxy if direct call failed
+  }
+
   const server = getServerProvidersStatus();
   if (server.serverProxy) {
     try {
       const proxyParams = new URLSearchParams({ path: cleanPath, ...(params ?? {}) });
-      const resp = await fetch(`/api/espn?${proxyParams.toString()}`);
+      const resp = await fetchWithTimeout(`/api/espn?${proxyParams.toString()}`, undefined, 8000);
       const ctype = resp.headers.get('content-type') ?? '';
       if (resp.ok && ctype.includes('application/json')) {
         return await resp.json();
       }
     } catch {
-      // fallback to direct ESPN call below
+      // ignore proxy error
     }
   }
-
-  try {
-    const resp = await fetch(directUrl);
-    if (!resp.ok) return null;
-    return await resp.json();
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 function formatDateParam(window: DateWindowFilter): string {
@@ -835,34 +887,39 @@ function teamNamesMatch(a: string, b: string): boolean {
 async function fetchOddsForCompetitions(
   competitions: CompetitionInfo[],
   oddsApiKey: string,
-  useServerProxy: boolean
+  useServerProxy: boolean,
+  serverOddsConfigured: boolean
 ): Promise<Map<string, BookmakerOdds>> {
   const oddsMap = new Map<string, BookmakerOdds>();
-  if (!oddsApiKey && !useServerProxy) return oddsMap;
+  const canUseProxy = useServerProxy && (serverOddsConfigured || Boolean(oddsApiKey));
+  if (!oddsApiKey && !canUseProxy) return oddsMap;
   const sportKeys = Array.from(
     new Set(competitions.map((c) => c.oddsApiSportKey).filter((k): k is string => Boolean(k)))
   ).slice(0, 12);
 
-  await Promise.all(
-    sportKeys.map(async (sportKey) => {
-      try {
-        let events: any[] = [];
-        if (useServerProxy) {
-          const headers: Record<string, string> = {};
-          if (oddsApiKey) headers['x-odds-api-key'] = oddsApiKey;
-          const resp = await fetch(`/api/odds?sportKey=${encodeURIComponent(sportKey)}`, { headers });
-          if (resp.ok) {
-            const payload = await resp.json();
-            if (Array.isArray(payload?.events)) events = payload.events;
-          }
-        } else if (oddsApiKey) {
-          const url = `https://api.the-odds-api.com/v4/sports/${sportKey}/odds/?apiKey=${encodeURIComponent(oddsApiKey)}&regions=eu,uk&markets=h2h,totals&oddsFormat=decimal`;
-          const resp = await fetch(url);
-          if (resp.ok) {
-            const data = await resp.json();
-            if (Array.isArray(data)) events = data;
-          }
+  await mapWithConcurrency(sportKeys, 4, async (sportKey) => {
+    try {
+      let events: any[] = [];
+      if (canUseProxy) {
+        const headers: Record<string, string> = {};
+        if (oddsApiKey) headers['x-odds-api-key'] = oddsApiKey;
+        const resp = await fetchWithTimeout(
+          `/api/odds?sportKey=${encodeURIComponent(sportKey)}`,
+          { headers },
+          8000
+        );
+        if (resp.ok) {
+          const payload = await resp.json();
+          if (Array.isArray(payload?.events)) events = payload.events;
         }
+      } else if (oddsApiKey) {
+        const url = `https://api.the-odds-api.com/v4/sports/${sportKey}/odds/?apiKey=${encodeURIComponent(oddsApiKey)}&regions=eu,uk&markets=h2h,totals&oddsFormat=decimal`;
+        const resp = await fetchWithTimeout(url, undefined, 8000);
+        if (resp.ok) {
+          const data = await resp.json();
+          if (Array.isArray(data)) events = data;
+        }
+      }
 
         const now = Date.now();
         for (const ev of events) {
@@ -902,8 +959,7 @@ async function fetchOddsForCompetitions(
       } catch {
         // ignore network issues
       }
-    })
-  );
+  });
   return oddsMap;
 }
 
@@ -981,9 +1037,10 @@ async function fetchFromApiFootball(
     const isoDate = formatIsoDate(dateWindow);
     const headers: Record<string, string> = {};
     if (apiFootballKey) headers['x-api-football-key'] = apiFootballKey;
-    const resp = await fetch(
+    const resp = await fetchWithTimeout(
       `/api/football?provider=api_football&endpoint=fixtures&date=${encodeURIComponent(isoDate)}`,
-      { headers }
+      { headers },
+      8000
     );
     if (!resp.ok) return { success: false, rateLimited: false, matches: [] };
     const payload = await resp.json();
@@ -1083,8 +1140,16 @@ async function enrichApiFootballMatchStats(match: MatchSnapshot): Promise<MatchS
     const headers: Record<string, string> = {};
     if (keys.apiFootballKey) headers['x-api-football-key'] = keys.apiFootballKey;
     const [statsResp, eventsResp] = await Promise.all([
-      fetch(`/api/football?provider=api_football&endpoint=statistics&fixture=${encodeURIComponent(fixId)}`, { headers }),
-      fetch(`/api/football?provider=api_football&endpoint=events&fixture=${encodeURIComponent(fixId)}`, { headers })
+      fetchWithTimeout(
+        `/api/football?provider=api_football&endpoint=statistics&fixture=${encodeURIComponent(fixId)}`,
+        { headers },
+        8000
+      ),
+      fetchWithTimeout(
+        `/api/football?provider=api_football&endpoint=events&fixture=${encodeURIComponent(fixId)}`,
+        { headers },
+        8000
+      )
     ]);
     let statsHome = { ...match.statsHome };
     let statsAway = { ...match.statsAway };
@@ -1173,7 +1238,7 @@ export async function fetchLiveCompetitions(
   const hasOddsApi = Boolean(keys.oddsApiKey || serverStatus.oddsApi);
 
   const [espnResults, afResult] = await Promise.all([
-    Promise.all(competitions.map((c) => fetchEspnScoreboard(c, dateParam))),
+    mapWithConcurrency(competitions, 8, (c) => fetchEspnScoreboard(c, dateParam)),
     hasApiFootball
       ? fetchFromApiFootball(competitions, dateWindow, keys.apiFootballKey, serverStatus.serverProxy)
       : Promise.resolve({ success: false, rateLimited: false, matches: [] as MatchSnapshot[] })
@@ -1203,14 +1268,18 @@ export async function fetchLiveCompetitions(
   if (serverStatus.serverProxy && dateWindow === 'TODAY' && (hasSportmonks || hasSportradar)) {
     await Promise.all([
       hasSportmonks
-        ? fetch('/api/football?provider=sportmonks', {
-            headers: keys.sportmonksToken ? { 'x-sportmonks-token': keys.sportmonksToken } : {}
-          }).catch(() => null)
+        ? fetchWithTimeout(
+            '/api/football?provider=sportmonks',
+            { headers: keys.sportmonksToken ? { 'x-sportmonks-token': keys.sportmonksToken } : {} },
+            6000
+          ).catch(() => null)
         : Promise.resolve(null),
       hasSportradar
-        ? fetch('/api/football?provider=sportradar', {
-            headers: keys.sportradarKey ? { 'x-sportradar-key': keys.sportradarKey } : {}
-          }).catch(() => null)
+        ? fetchWithTimeout(
+            '/api/football?provider=sportradar',
+            { headers: keys.sportradarKey ? { 'x-sportradar-key': keys.sportradarKey } : {} },
+            6000
+          ).catch(() => null)
         : Promise.resolve(null)
     ]);
   }
@@ -1221,7 +1290,9 @@ export async function fetchLiveCompetitions(
 
   if (dateWindow === 'TODAY' && countActiveOrUpcoming() < 4) {
     const tomorrowParam = formatDateParam('TOMORROW');
-    const tomorrowResults = await Promise.all(competitions.map((c) => fetchEspnScoreboard(c, tomorrowParam)));
+    const tomorrowResults = await mapWithConcurrency(competitions, 8, (c) =>
+      fetchEspnScoreboard(c, tomorrowParam)
+    );
     tomorrowResults.forEach((res, idx) => {
       if (res.success) anySuccess = true;
       if (res.matches.length > 0) activeComps.push(competitions[idx]);
@@ -1235,7 +1306,9 @@ export async function fetchLiveCompetitions(
 
     if (countActiveOrUpcoming() < 4) {
       const weekParam = formatDateParam('WEEK');
-      const weekResults = await Promise.all(competitions.slice(0, 18).map((c) => fetchEspnScoreboard(c, weekParam)));
+      const weekResults = await mapWithConcurrency(competitions.slice(0, 16), 6, (c) =>
+        fetchEspnScoreboard(c, weekParam)
+      );
       weekResults.forEach((res, idx) => {
         if (res.success) anySuccess = true;
         if (res.matches.length > 0) activeComps.push(competitions[idx]);
@@ -1255,7 +1328,8 @@ export async function fetchLiveCompetitions(
   const oddsMap = await fetchOddsForCompetitions(
     dedupActiveComps.length > 0 ? dedupActiveComps : competitions,
     keys.oddsApiKey,
-    serverStatus.serverProxy
+    serverStatus.serverProxy,
+    serverStatus.oddsApi
   );
 
   const statusOrder: Record<MatchStatus, number> = {
@@ -1269,21 +1343,19 @@ export async function fetchLiveCompetitions(
     (a, b) => statusOrder[a.status] - statusOrder[b.status] || a.startTimeEpochMs - b.startTimeEpochMs
   );
 
-  // Enrich LIVE, HALFTIME, and soonest SCHEDULED matches cleanly (venue/H2H/injuries/lineups + Pickcenter real odds)
-  const enriched = await Promise.all(
-    preSorted.map(async (m, idx) => {
-      const withOdds = attachRealOdds(m, oddsMap);
-      if (
-        withOdds.status === 'LIVE' ||
-        withOdds.status === 'HALFTIME' ||
-        (withOdds.status === 'SCHEDULED' && idx < 32) ||
-        (withOdds.status === 'FINISHED' && idx < 8)
-      ) {
-        return enrichEspnMatchSummary(withOdds);
-      }
-      return withOdds;
-    })
-  );
+  // Enrich LIVE, HALFTIME, and soonest SCHEDULED matches with bounded concurrency (details load on open too)
+  const enriched = await mapWithConcurrency(preSorted, 6, async (m, idx) => {
+    const withOdds = attachRealOdds(m, oddsMap);
+    if (
+      withOdds.status === 'LIVE' ||
+      withOdds.status === 'HALFTIME' ||
+      (withOdds.status === 'SCHEDULED' && idx < 14) ||
+      (withOdds.status === 'FINISHED' && idx < 4)
+    ) {
+      return enrichEspnMatchSummary(withOdds);
+    }
+    return withOdds;
+  });
 
   const timelines = loadTimelinesMap();
   const withTimelines = enriched.map((m) => {
@@ -1301,12 +1373,10 @@ export async function fetchLiveCompetitions(
 
   const hasPickcenterOdds = sorted.some((m) => m.odds != null);
   const resolvedOddsSource = hasOddsApi
-    ? serverStatus.oddsApi && !keys.oddsApiKey
-      ? 'The Odds API v4 (Vercel)'
-      : 'The Odds API v4 (activa)'
+    ? 'The Odds API v4 (activa)'
     : hasPickcenterOdds
       ? `ESPN Pickcenter (${sorted.find((m) => m.odds != null)?.odds?.bookmakerName ?? 'DraftKings'})`
-      : 'Sin proveedor de cuotas (configure ODDS_API_KEY en Vercel)';
+      : 'Cuotas no disponibles para esta jornada';
 
   const activePrimarySource: DataProviderSource =
     hasApiFootball && afResult.matches.length > 0 ? 'API-Football v3' : 'ESPN Live Feed';
@@ -1342,7 +1412,12 @@ export async function fetchLiveCompetitions(
   let cached: MatchSnapshot[] = [];
   try {
     const raw = localStorage.getItem(CACHE_STORAGE_KEY);
-    if (raw) cached = JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        cached = parsed.filter(isValidCachedMatch);
+      }
+    }
   } catch {
     cached = [];
   }
@@ -1352,7 +1427,7 @@ export async function fetchLiveCompetitions(
     diagnostics: {
       connectionStatus: 'SIN CONEXIÓN',
       primarySource: 'Caché Local (Browser)',
-      oddsSource: hasOddsApi ? 'The Odds API v4' : 'Sin proveedor de cuotas',
+      oddsSource: hasOddsApi ? 'The Odds API v4' : 'Sin cuotas en caché',
       lastUpdatedMs: cached[0]?.lastUpdatedMs ?? 0,
       statusDetail:
         cached.length > 0
@@ -1595,7 +1670,7 @@ export async function fetchTeamHistory(
 
 export async function fetchTeamHistoriesForMatches(
   matches: MatchSnapshot[],
-  maxMatches: number = 40
+  maxMatches: number = 16
 ): Promise<Record<string, { home: TeamHistoricalProfile | null; away: TeamHistoricalProfile | null }>> {
   const targets = matches
     .filter((m) => m.status !== 'FINISHED' && m.status !== 'POSTPONED')
@@ -1606,16 +1681,14 @@ export async function fetchTeamHistoriesForMatches(
     })
     .slice(0, maxMatches);
   const out: Record<string, { home: TeamHistoricalProfile | null; away: TeamHistoricalProfile | null }> = {};
-  await Promise.all(
-    targets.map(async (m, idx) => {
-      const enrichBoxes = idx < 12;
-      const [home, away] = await Promise.all([
-        fetchTeamHistory(m.competition, m.homeTeamId, m.homeTeamName, 10, enrichBoxes),
-        fetchTeamHistory(m.competition, m.awayTeamId, m.awayTeamName, 10, enrichBoxes)
-      ]);
-      out[m.id] = { home, away };
-    })
-  );
+  await mapWithConcurrency(targets, 4, async (m, idx) => {
+    const enrichBoxes = idx < 4;
+    const [home, away] = await Promise.all([
+      fetchTeamHistory(m.competition, m.homeTeamId, m.homeTeamName, 10, enrichBoxes),
+      fetchTeamHistory(m.competition, m.awayTeamId, m.awayTeamName, 10, enrichBoxes)
+    ]);
+    out[m.id] = { home, away };
+  });
   return out;
 }
 
